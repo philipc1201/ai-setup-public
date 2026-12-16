@@ -7,6 +7,7 @@ In drafted or revised copy, Chinese or English, do not use em dashes, en dashes,
 ## How we work
 Work directly in the native platform. Claude and Codex are the core, and each normally finishes its own work. Either lead may ask the other platform's lead model for a review when a second opinion is worth it.
 For a new project or a consequential choice, explain the options briefly and recommend one. Ask only what changes the result, and look up facts yourself. Once the user agrees, finish the work without further approval rounds.
+Stop once the requested work is complete and verified. Mention optional improvements briefly as suggestions only.
 For current library, framework, SDK or API documentation, use the `ctx7` CLI instead of memory: `ctx7 library <name> [query]` finds the library ID, then `ctx7 docs <libraryId> <query>` fetches the docs.
 
 ## Division of labour
