@@ -1,0 +1,11 @@
+{
+  "generative-media-higgsfield": {
+    "purpose": "Higgsfield圖片／短片生成及鏡頭指導；MuAPI創意方法的獨立改寫版"
+  },
+  "ponytail": {
+    "purpose": "寫 code 時用最少而完整嘅改動：先睇現有 code、標準庫、已裝 dependency，再寫新嘢；驗證、錯誤處理、安全、accessibility 唔削。只收 prompt，冇裝 plugin 同 hooks"
+  },
+  "talking-head-recut": {
+    "purpose": "將現有講者片加上同逐字稿同步嘅設計卡（標題、lower third、數據、引言、畫中畫），9:16／16:9／4:5，原片唔郁；用 HyperFrames 渲染，繁中用 Noto Sans HK／TC"
+  }
+}
