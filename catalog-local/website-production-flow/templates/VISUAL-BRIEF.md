@@ -6,6 +6,8 @@
 - Primary CTA:
 - Secondary CTA:
 - Conversion proof required:
+- Eligible visits, success event, deduplication and guardrail:
+- Measurement environment and permission boundary:
 
 ## Audience and physical scene
 
@@ -65,6 +67,9 @@
 - Media fallback:
 - Performance requirements:
 - Browser/device checks:
+- Before/after screenshot states and performance budgets:
+- Interaction trigger, interrupted state, keyboard and reduced-motion equivalents:
+- Explicit design feedback, reason and project scope:
 
 ## Freeze rule
 
