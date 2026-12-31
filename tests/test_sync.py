@@ -1,10 +1,16 @@
 """Checks for sync.py against a throwaway home folder. Run: python -X utf8 -m unittest discover -s tests"""
+import hashlib
+import os
 import re
+import shutil
+import stat
 import sys
 import tempfile
 import tomllib
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -23,6 +29,32 @@ class SyncTests(unittest.TestCase):
 
     def tearDown(self):
         self.tmp.cleanup()
+
+    def test_skill_frontmatter_is_plain_yaml(self):
+        # YAML reads an unquoted ": " or " #" as a new key or a comment. No parser is needed to catch that.
+        for skill in sorted(ROOT.glob('*/*/SKILL.md')):
+            if skill.parts[len(ROOT.parts)] not in ('catalog-local', 'skills'):
+                continue
+            text = sync.read(skill).decode('utf-8')
+            front = re.match(r'---\n(.*?)\n---\n', text, re.S)
+            with self.subTest(skill=skill.parent.name):
+                self.assertIsNotNone(front)
+                for line in front.group(1).split('\n'):
+                    match = re.match(r'[\w-]+: +([^"\'>|\[{].*)', line)
+                    if match:
+                        self.assertNotRegex(match.group(1), r': |:$| #')
+
+    def test_tree_skips_finder_metadata_at_every_depth(self):
+        source = self.home / 'source'
+        nested = source / 'example' / 'assets'
+        nested.mkdir(parents=True)
+        for folder in (source, nested):
+            (folder / '.DS_Store').write_bytes(b'finder')
+        (nested / 'icon.svg').write_bytes(b'<svg/>')
+        target = self.state / 'catalog'
+        self.assertEqual(sync.tree(source, target), {
+            target / 'example/assets/icon.svg': b'<svg/>',
+        })
 
     def test_dry_run_writes_nothing(self):
         changes = sync.run(self.home, apply=False)
@@ -173,6 +205,152 @@ class SyncTests(unittest.TestCase):
             body = text.split('---', 2)[2] if text.startswith('---') else text
             body = re.sub(r'^\|[-|]+\|$', '', body, flags=re.M)  # markdown table rule
             self.assertIsNone(re.search(r'[—–]|──| -- ', body), path.name)
+
+
+class SyncBackupTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.home = Path(temp.name) / 'user'
+        self.home.mkdir()
+
+    def test_backup_failure_leaves_all_targets_unchanged(self):
+        first = self.home / '.codex/AGENTS.md'
+        second = self.home / '.claude/CLAUDE.md'
+        for target in (first, second):
+            target.parent.mkdir()
+            target.write_bytes(b'original')
+        replace = os.replace
+
+        def fail_second_backup(source, path):
+            if 'backups' in path.parts and path.name == 'CLAUDE.md':
+                raise OSError('backup failed')
+            return replace(source, path)
+
+        with patch.object(sync.os, 'replace', fail_second_backup), self.assertRaisesRegex(RuntimeError, 'backup failed'):
+            sync.run(self.home, True)
+        for target in (first, second):
+            self.assertEqual(target.read_bytes(), b'original')
+        self.assertFalse((self.home / '.ai-dev-workflow/global').exists())
+        self.assertEqual(list(self.home.rglob('.sync-*.tmp')), [])
+
+
+class SyncRecoveryTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.home = Path(temp.name) / 'home'
+        self.first = self.home / '.codex/AGENTS.md'
+        self.second = self.home / '.claude/CLAUDE.md'
+        for path in (self.first, self.second):
+            path.parent.mkdir(parents=True)
+            path.write_bytes(b'original')
+            if os.name != 'nt':
+                path.chmod(0o640)
+        self.enterContext(patch.object(sync, 'plan', return_value={self.first: b'new', self.second: b'updated'}))
+
+    def assert_recoverable(self, message):
+        self.assertEqual(self.first.read_bytes(), b'new')
+        self.assertEqual(self.second.read_bytes(), b'original')
+        self.assertIn(f'Completed: {self.first.relative_to(self.home)}', message)
+        self.assertIn(f'Pending: {self.second.relative_to(self.home)}', message)
+        backup = Path(message.splitlines()[-1].removeprefix('Backup directory: '))
+        self.assertEqual(list(self.home.rglob('.sync-*.tmp')), [])
+        for target in (self.first, self.second):
+            saved = backup / target.relative_to(self.home)
+            self.assertEqual(saved.read_bytes(), b'original')
+            if os.name != 'nt':
+                self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o640)
+                self.assertEqual(stat.S_IMODE(saved.stat().st_mode), 0o640)
+        return backup
+
+    def test_cli_reports_interruption_without_traceback(self):
+        from io import StringIO
+        with patch.object(sys, 'argv', ['sync.py', '--apply', '--home', str(self.home)]), \
+                patch.object(sync.os, 'replace', side_effect=PermissionError('locked')), \
+                patch.object(sys, 'stderr', StringIO()) as output, self.assertRaises(SystemExit) as exit_code:
+            sync.main()
+        self.assertEqual(exit_code.exception.code, 2)
+        for label in ('locked', 'Completed: none', 'Pending:', 'Backup directory:'):
+            self.assertIn(label, output.getvalue())
+        self.assertNotIn('Traceback', output.getvalue())
+
+    def test_interrupted_after_replace_reports_actual_state(self):
+        replace = os.replace
+
+        def interrupt(source, path):
+            replace(source, path)
+            if path == self.first:
+                raise KeyboardInterrupt
+
+        with patch.object(sync.os, 'replace', interrupt), self.assertRaises(RuntimeError) as error:
+            sync.run(self.home, True)
+        self.assert_recoverable(str(error.exception))
+
+    def test_short_write_is_recoverable_and_rerun_completes(self):
+        open_file = os.fdopen
+        opened = 0
+
+        @contextmanager
+        def short_write(fd, mode):
+            nonlocal opened
+            opened += 1
+            with open_file(fd, mode) as stream:
+                if opened == 4:  # Two backups, first target, then second target.
+                    write = stream.write
+                    with patch.object(stream, 'write', lambda data: write(data[:1])):
+                        yield stream
+                else:
+                    yield stream
+
+        with patch.object(sync.os, 'fdopen', short_write), self.assertRaisesRegex(RuntimeError, 'Short write') as error:
+            sync.run(self.home, True)
+        self.assert_recoverable(str(error.exception))
+        self.assertEqual(sync.run(self.home, True), [('replace', self.second)])
+        self.assertEqual(self.second.read_bytes(), b'updated')
+        self.assertEqual(sync.run(self.home, False), [])
+
+    def test_locked_target_and_restore_to_clean_profile(self):
+        replace = os.replace
+
+        def deny_locked(source, path):
+            if path == self.second:
+                raise PermissionError('simulated Windows sharing violation')
+            return replace(source, path)
+
+        private = self.home / '.ai-dev-workflow/catalog/demo/customer.txt'
+        private.parent.mkdir(parents=True)
+        private.write_bytes(b'synthetic private content')
+        expected = hashlib.sha256(self.second.read_bytes()).digest()
+        with patch.object(sync.os, 'replace', deny_locked), self.assertRaisesRegex(RuntimeError, 'sharing violation') as error:
+            sync.run(self.home, True)
+        backup = self.assert_recoverable(str(error.exception))
+        clean = self.home.parent / 'restored'
+        shutil.copytree(backup, clean)
+        for target in (self.first, self.second):
+            restored = clean / target.relative_to(self.home)
+            self.assertEqual(hashlib.sha256(restored.read_bytes()).digest(), expected)
+            if os.name != 'nt':
+                self.assertEqual(stat.S_IMODE(restored.stat().st_mode), 0o640)
+        self.assertFalse((clean / private.relative_to(self.home)).exists())
+        self.assertTrue(private.is_file())
+
+    def test_later_edit_is_preserved(self):
+        fsync = os.fsync
+        staged = 0
+
+        def edit_while_staging(fd):
+            nonlocal staged
+            fsync(fd)
+            staged += 1
+            if staged == 4:
+                self.second.write_bytes(b'newer manual edit')
+
+        with patch.object(sync.os, 'fsync', edit_while_staging), self.assertRaisesRegex(RuntimeError, 'File changed') as error:
+            sync.run(self.home, True)
+        self.assertIn(f'Check manually: {self.second.relative_to(self.home)}', str(error.exception))
+        self.assertEqual(self.second.read_bytes(), b'newer manual edit')
+        self.assertEqual(list(self.home.rglob('.sync-*.tmp')), [])
 
 
 if __name__ == '__main__':

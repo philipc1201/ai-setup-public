@@ -116,8 +116,8 @@ ctx7 library react "useEffect cleanup"
 
 只加入自己信任、已檢查嘅來源。每項用 `path` 指向絕對路徑或 `~/` 開頭嘅資料夾，`skills` 係名稱清單。名稱只接受小寫英文字母、數字同單個連字號，最多 64 字，唔可以同內附 skill 重名。來源檔案會複製到 catalog，請先移走私密資料。唔好提交自己嘅來源設定。
 
-同步會拒絕連結目錄、junction、共用硬連結檔案同不合法嘅目的地。現有 dotfiles 如果用連結管理，先用獨立空目錄試裝，再手動整合。避免同步期間由其他程式改動安裝目錄。同步唔係交易式操作，如途中出現磁碟或權限錯誤，請按備份還原。
+同步會拒絕連結目錄、junction、共用硬連結檔案同不合法嘅目的地。現有 dotfiles 如果用連結管理，先用獨立空目錄試裝，再手動整合。避免同步期間由其他程式改動安裝目錄。同步唔係交易式操作。如果中途停止，訊息會列出完成、未完成同備份位置，請先核對再按備份還原。
 
 ## 授權
 
-原創部分見 [MIT License](LICENSE)。第三方素材保留各自授權同署名，包括 [grilling](skills/grilling/_UPSTREAM_LICENSES/NOTICE.txt)、[ponytail](catalog-local/ponytail/NOTICE.txt)、[Higgsfield](catalog-local/generative-media-higgsfield/LICENSES.txt) 同 [影片模板、字體及外部 GSAP 說明](catalog-local/talking-head-recut/NOTICE.md)。分享衍生版本時請保留相關聲明，唔好加入個人備份、帳戶資料或客戶素材。
+原創部分見 [MIT License](LICENSE)。第三方素材保留各自授權同署名，包括 [grilling](skills/grilling/_UPSTREAM_LICENSES/NOTICE.txt)、[ponytail](catalog-local/ponytail/NOTICE.txt)、[Higgsfield](catalog-local/generative-media-higgsfield/LICENSES.txt) 、[網頁檢查捲動取樣](catalog-local/playwright-check/NOTICE.txt) 同 [影片模板、字體及外部 GSAP 說明](catalog-local/talking-head-recut/NOTICE.md)。分享衍生版本時請保留相關聲明，唔好加入個人備份、帳戶資料或客戶素材。

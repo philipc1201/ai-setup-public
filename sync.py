@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import stat
 import tempfile
@@ -55,7 +56,7 @@ def tree(source: Path, target: Path) -> dict[Path, bytes]:
     def visit(folder: Path) -> None:
         check_path(source, folder, directory=True)
         for child in sorted(folder.iterdir()):
-            if child.name in {'.git', '__pycache__', 'node_modules'}:
+            if child.name in {'.git', '.DS_Store', '__pycache__', 'node_modules'}:
                 continue
             if child.is_dir():
                 visit(child)
@@ -126,18 +127,27 @@ def cell(text: str, limit: int = 220) -> str:
     return text if len(text) <= limit else text[:limit - 1].rstrip() + '…'
 
 
-def build_index(state: Path, planned: dict[Path, bytes]) -> bytes:
-    """Every catalog skill on disk or about to be written, plus reference-only notes."""
-    notes = json.loads(read(ROOT / 'catalog-notes.json')) if (ROOT / 'catalog-notes.json').exists() else {}
-    catalog = state / 'catalog'
+def catalog_entries(home: Path) -> dict[str, bytes]:
+    """Entry files on disk, including retained user skills."""
+    catalog = home / '.ai-dev-workflow/catalog'
+    check_path(home, catalog, directory=True)
     skills: dict[str, bytes] = {}
     if catalog.is_dir():
         for folder in sorted(catalog.iterdir()):
             if not folder.is_dir():
                 continue
-            check_path(state.parent, folder / 'SKILL.md')
-            if (folder / 'SKILL.md').is_file():
-                skills[folder.name] = (folder / 'SKILL.md').read_bytes()
+            entry = folder / 'SKILL.md'
+            check_path(home, entry)
+            if entry.is_file():
+                skills[folder.name] = entry.read_bytes()
+    return skills
+
+
+def build_index(state: Path, planned: dict[Path, bytes]) -> bytes:
+    """Every catalog skill on disk or about to be written, plus reference-only notes."""
+    notes = json.loads(read(ROOT / 'catalog-notes.json')) if (ROOT / 'catalog-notes.json').exists() else {}
+    catalog = state / 'catalog'
+    skills = catalog_entries(state.parent)
     for path, data in planned.items():
         if path.name == 'SKILL.md' and path.parent.parent == catalog:
             skills[path.parent.name] = data
@@ -181,7 +191,6 @@ def plan(home: Path, sources: list[dict] | None = None) -> dict[Path, bytes]:
                 raise ValueError(f'Duplicate skill: {folder.name}')
             names.add(folder.name.casefold())
             out.update(tree(folder, state / 'catalog' / folder.name))
-    check_path(home, state / 'catalog', directory=True)
     check_path(home, state / 'CATALOG-INDEX.md')
     out[state / 'CATALOG-INDEX.md'] = build_index(state, out)
     for path in out:
@@ -196,12 +205,17 @@ def run(home: Path, apply: bool, sources: list[dict] | None = None) -> list[tupl
         raise ValueError('Use a home path without parent traversal.')
     check_path(home, home, directory=True)
     files = plan(home, sources)
+    original = {}
     changes = []
     for path, data in files.items():
-        if not path.exists():
+        previous = snapshot(home, path)
+        if previous is None:
             changes.append(('create', path))
-        elif path.read_bytes() != data:
+        elif previous[0] != data:
             changes.append(('replace', path))
+        else:
+            continue
+        original[path] = previous
 
     backups = home / '.ai-dev-workflow/backups'
     replace = [path for action, path in changes if action == 'replace']
@@ -209,21 +223,85 @@ def run(home: Path, apply: bool, sources: list[dict] | None = None) -> list[tupl
         check_path(home, backups, directory=True)
     if not apply:
         return changes
-    if replace:
-        backups.mkdir(parents=True, exist_ok=True)
-        backup = Path(tempfile.mkdtemp(prefix=time.strftime('sync-%Y%m%d-%H%M%S-'), dir=backups))
-        for path in replace:
-            check_path(home, path)
-            saved = backup / path.relative_to(home)
-            check_path(home, saved)
-            saved.parent.mkdir(parents=True, exist_ok=True)
-            saved.write_bytes(path.read_bytes())
-    for _, path in changes:
-        check_path(home, path)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        check_path(home, path)
-        path.write_bytes(files[path])
+    backup = None
+    try:
+        if replace:
+            backups.mkdir(parents=True, exist_ok=True)
+            check_path(home, backups, directory=True)
+            backup = Path(tempfile.mkdtemp(prefix=time.strftime('sync-%Y%m%d-%H%M%S-'), dir=backups))
+            for path in replace:
+                data, mode = original[path]
+                saved = backup / path.relative_to(home)
+                atomic_write(home, saved, data, mode, None)
+        for _, path in changes:
+            previous = original[path]
+            atomic_write(home, path, files[path], previous[1] if previous else None, previous)
+    except (OSError, ValueError, KeyboardInterrupt) as error:
+        # A signal may arrive after replace but before Python records success.
+        done, pending, uncertain = [], [], []
+        for _, path in changes:
+            relative = str(path.relative_to(home))
+            try:
+                current = snapshot(home, path)
+            except (OSError, ValueError):
+                uncertain.append(relative)
+                continue
+            if current is not None and current[0] == files[path]:
+                done.append(relative)
+            elif current == original[path]:
+                pending.append(relative)
+            else:
+                uncertain.append(relative)
+        message = [
+            f'Sync stopped: {str(error) or type(error).__name__}',
+            'Completed: ' + (', '.join(done) or 'none'),
+            'Pending: ' + (', '.join(pending) or 'none'),
+            'Check manually: ' + (', '.join(uncertain) or 'none'),
+            'Backup directory: ' + (str(backup) if backup else 'none created'),
+        ]
+        raise RuntimeError('\n'.join(message)) from error
     return changes
+
+
+def snapshot(home: Path, path: Path) -> tuple[bytes, int] | None:
+    """Capture the bytes and mode of an ordinary file, checking links first."""
+    check_path(home, path)
+    try:
+        mode = stat.S_IMODE(path.lstat().st_mode)
+        return path.read_bytes(), mode
+    except FileNotFoundError:
+        return None
+
+
+def atomic_write(home: Path, path: Path, data: bytes, mode: int | None,
+                 previous: tuple[bytes, int] | None) -> None:
+    check_path(home, path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    check_path(home, path)
+    fd, name = tempfile.mkstemp(prefix='.sync-', suffix='.tmp', dir=path.parent)
+    temp = Path(name)
+    try:
+        with os.fdopen(fd, 'wb') as stream:
+            if stream.write(data) != len(data):
+                raise OSError(f'Short write: {path}')
+            stream.flush()
+            os.fsync(stream.fileno())
+        if temp.read_bytes() != data:
+            raise OSError(f'Write verification failed: {path}')
+        if mode is not None:
+            temp.chmod(mode & 0o777)
+        if snapshot(home, path) != previous:
+            raise OSError(f'File changed since the sync plan was prepared: {path}')
+        if previous is not None and not os.access(path, os.W_OK):
+            raise PermissionError(f'File is not writable: {path}')
+        os.replace(temp, path)
+    finally:
+        # Windows cannot unlink a read-only staging file after a failed replace.
+        if temp.exists():
+            check_path(home, temp)
+            if sys.platform == 'win32':
+                temp.chmod(stat.S_IREAD | stat.S_IWRITE)
+            temp.unlink()
 
 
 def main() -> int:
